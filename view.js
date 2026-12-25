@@ -13,6 +13,7 @@ import { nameLook, surfaceLook, textureImage } from './looks.js';
 import { BALL_REST, GATE_PAST, RESPAWN_CLEARANCE, floorOf, isGate, isSolid, isVolume, isZone, single } from './doc.js';
 import { docSig, ed, eyeOff, shapeData } from './state.js';
 import { ui } from './ui.js';
+import { controls, keyOf } from './keys.js';
 
 // Unreal is left-handed Z-up, Three.js right-handed Y-up: swapping Y and Z converts without mirroring.
 const UU = Math.PI / 32768;                       // rotator units to radians
@@ -37,7 +38,8 @@ for (const rot of [[0, 0, 0], [3160, 25980, -4096], [-5728, 64096, -5328], [0, -
   console.assert(back.every((ax, i) => ax.every((v, k) => Math.abs(v - want[i][k]) < 1e-3)), 'rotation round trip failed', rot);
 }
 
-// what main.js hears from the view: picks, drags (with [{uid, loc, rot, scale3d}] read back), brush strokes
+// what main.js hears from the view: picks, drags (with [{uid, loc, rot, scale3d}] read back; null: only a click on a
+// handle), brush strokes
 /** @type {Record<'pick' | 'dragStart' | 'drag' | 'dragEnd' | 'strokeStart' | 'strokeStep' | 'strokeEnd', (...args: any[]) => void>} */
 export const hooks = { pick() {}, dragStart() {}, drag() {}, dragEnd() {}, strokeStart() {}, strokeStep() {}, strokeEnd() {} };
 
@@ -126,15 +128,24 @@ gizmo.addEventListener('dragging-changed', e => {
   orbit.enabled = !e.value;
   if (e.value) {
     drag = startDrag();
+    gripped = true;
     hooks.dragStart(selected.map(o => o.userData.uid));
   } else {
+    const { far } = drag, axis = gizmo.axis;
     drag = null;
     endDrag();
-    hooks.dragEnd(selected.map(readBack));
+    hooks.dragEnd(far ? selected.map(readBack) : null);
     attach();
+    ui.axis.value = /^[XYZ]+$/.test(axis ?? '') ? axis : null;   // typing a number now goes to this handle; free turns take none
   }
 });
 gizmo.addEventListener('objectChange', () => {
+  if (drag && !drag.far && !(drag.far = travelled(...dragAt))) {   // still a click: nothing moves yet
+    pivot.position.copy(drag.pos);
+    pivot.quaternion.copy(drag.quat);
+    pivot.scale.copy(drag.scale);
+    return;
+  }
   if (drag) snapDrag();
   pivot.updateMatrixWorld();
   selected.forEach((o, k) => pivot.matrixWorld.clone().multiply(offsets[k]).decompose(o.position, o.quaternion, o.scale));
@@ -143,6 +154,35 @@ gizmo.addEventListener('objectChange', () => {
   hooks.drag(selected.map(readBack));
 });
 export const dragging = () => gizmo.dragging;
+
+// Typed measurements (main.js applyMeasure): where the selection would stand after `values` (three's axes) on the
+// handle last clicked: a distance, degrees or factors. Scaling keeps the side in place that a drag would.
+const usedOf = axis => AXES.filter(c => axis.includes(c.toUpperCase()));
+export function measured(mode, axis, values) {
+  const from = { ...startDrag(), pos: pivot.position.clone(), quat: pivot.quaternion.clone(), scale: pivot.scale.clone() }, used = usedOf(axis);
+  if (mode === 'translate') used.forEach((c, n) => { pivot.position[c] += values[n]; });
+  if (mode === 'rotate') pivot.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3().setComponent(AXES.indexOf(axis.toLowerCase()), 1),
+    THREE.MathUtils.degToRad(values[0]) * (axis === 'Y' ? -1 : 1)));   // the way Unreal counts yaw
+  if (mode === 'scale') {
+    used.forEach((c, n) => { pivot.scale[c] *= values[n]; });
+    anchorSize(used, from);
+  }
+  pivot.updateMatrixWorld();
+  const list = selected.map((o, k) => {
+    const t = { userData: o.userData, position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), scale: new THREE.Vector3() };
+    pivot.matrixWorld.clone().multiply(offsets[k]).decompose(t.position, t.quaternion, t.scale);
+    return readBack(t);
+  });
+  pivot.position.copy(from.pos);
+  pivot.quaternion.copy(from.quat);
+  pivot.scale.copy(from.scale);
+  pivot.updateMatrixWorld();
+  return list;
+}
+export function sizeNow() {                       // the selection's size along the gizmo's axes, as three's {x, y, z}
+  const { size, scale } = startDrag();
+  return new THREE.Vector3(...AXES.map(c => size[c] * Math.abs(scale[c])));
+}
 
 // Snapping (G) while dragging: the selection's lower corner lands on the grid, unless one of its faces or its middle
 // comes within a few pixels of a nearby shape's, which it then lines up with. Sizes go in grid steps, yaw in 15°
@@ -213,11 +253,15 @@ function snapSize(used) {
   } else if (snapping()) {
     for (const c of used) s[c] = Math.sign(s[c] || 1) * Math.max(step, Math.round(size[c] * Math.abs(s[c]) / step) * step) / size[c];
   }
-  pivot.position.copy(drag.pos);
-  if (used.length === 3) pivot.position.y += (drag.pos.y - drag.box.min.y) * (s.x / start.x - 1);
+  anchorSize(used, drag);
+}
+function anchorSize(used, from) {                 // the side across from the handle stays; scaling all ways, the bottom
+  const s = pivot.scale, { scale: start, size } = from;
+  pivot.position.copy(from.pos);
+  if (used.length === 3) pivot.position.y += (from.pos.y - from.box.min.y) * (s.x / start.x - 1);
   else for (const c of used) {
     const grown = size[c] * (Math.abs(s[c]) - Math.abs(start[c])), dir = new THREE.Vector3().setComponent(AXES.indexOf(c), 1);
-    pivot.position.addScaledVector(dir.applyQuaternion(drag.quat), Math.sign(drag.grab[c] || 1) * grown / 2);
+    pivot.position.addScaledVector(dir.applyQuaternion(from.quat), Math.sign(from.grab[c] || 1) * grown / 2);
   }
 }
 function snapTurn() {
@@ -275,6 +319,7 @@ renderer.setAnimationLoop(() => {
   if (stroking) hooks.strokeStep(dt, brushPoint);
   flyCamera(dt);
   orbit.update();
+  gizmo._gizmo.axis = gizmo.axis ?? ui.axis.value;   // the handle a number goes to stays lit
   renderNow();
 });
 export function renderNow() {
@@ -284,37 +329,121 @@ export function renderNow() {
   for (const [o, p, q] of posed) { o.position.copy(p); o.quaternion.copy(q); o.visible = true; }
   drawLabels();
 }
-export const held = new Set();                    // keys down right now, read every frame by flyCamera
-window.addEventListener('keyup', e => held.delete(e.key.toLowerCase()));
-window.addEventListener('blur', () => held.clear());
+// The camera: OrbitControls orbits, pans and zooms on the drags the controls (keys.js) give it; looking around, flying,
+// the wheel and the standard views are here.
+const held = new Map();                           // keys down right now: code -> key, read every frame by flyCamera
+export const hold = e => { const key = keyOf(e); if (key) held.set(e.code, key); };
+window.addEventListener('keyup', e => { held.delete(e.code); if (e.key === 'Meta') held.clear(); });   // a Mac sends no keyup for keys let go under ⌘
+let looking = false, lookAtPx = [0, 0], flew = false, flySpeed = 1, fast = false;
+export const isLooking = () => looking;
+const endLook = () => { looking = false; };
+window.addEventListener('blur', () => { held.clear(); fast = false; endLook(); });
+for (const type of ['keydown', 'keyup']) window.addEventListener(type, e => { fast = /** @type {KeyboardEvent} */ (e).shiftKey; }, true);
+const BUTTON = ['left', 'middle', 'right'];
+/** What a mouse press does, before OrbitControls and the gizmo hear of it */
+function pressed(ev) {
+  if (ev.pointerType === 'touch') return;
+  const shift = ev.shiftKey || ev.ctrlKey || ev.metaKey, painting = brushOn && ev.button === 0;   // painting: Alt frees the drag for the camera, with Shift too
+  const does = controls.value.mouse[BUTTON[ev.button]]?.[ev.altKey && !(painting && ev.shiftKey) ? 2 : shift ? 1 : 0] ?? 'none';
+  const { ROTATE, PAN, DOLLY } = THREE.MOUSE;     // OrbitControls swaps orbit and pan itself while Shift, Ctrl or ⌘ is down
+  const button = { orbit: shift ? PAN : ROTATE, pan: shift ? ROTATE : PAN, zoom: DOLLY }[does] ?? null;
+  orbit.mouseButtons = { LEFT: button, MIDDLE: button, RIGHT: button };
+  gizmo.enabled = !ev.altKey;                     // Alt-drags are the camera's, over the gizmo too
+  if (does !== 'look') return;
+  looking = true;
+  lookAtPx = [ev.clientX, ev.clientY];
+  renderer.domElement.setPointerCapture(ev.pointerId);
+}
+renderer.domElement.addEventListener('mousedown', ev => { if (ev.button === 1) ev.preventDefault(); });   // no autoscroll
+for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { endLook(); gizmo.enabled = true; });
+renderer.domElement.addEventListener('pointermove', ev => {
+  if (!looking) return;
+  const [dx, dy] = [ev.clientX - lookAtPx[0], ev.clientY - lookAtPx[1]], to = orbit.target.clone().sub(camera.position);
+  lookAtPx = [ev.clientX, ev.clientY];
+  const s = new THREE.Spherical().setFromVector3(to);
+  s.theta -= dx * 0.003;
+  s.phi = Math.min(Math.PI - 0.01, Math.max(0.01, s.phi + dy * 0.003));
+  orbit.target.copy(camera.position).add(to.setFromSpherical(s));
+  flew = true;
+});
 function flyCamera(dt) {
-  const forward = camera.getWorldDirection(new THREE.Vector3()).setY(0);
+  const keys = controls.value.keys, down = new Set(held.values());
+  const on = (id, flying) => keys[id].some(k => down.has(k)) || looking && !!flying && keys[flying].some(k => down.has(k)) ? 1 : 0;
+  const ahead = camera.getWorldDirection(new THREE.Vector3()), forward = ahead.clone().setY(0);
   if (forward.lengthSq() < 1e-4) forward.set(0, 1, 0).applyQuaternion(camera.quaternion).setY(0);   // looking straight down
   forward.normalize();
-  const right = new THREE.Vector3(-forward.z, 0, forward.x), move = new THREE.Vector3();
-  if (held.has('w')) move.add(forward);
-  if (held.has('s')) move.sub(forward);
-  if (held.has('d')) move.add(right);
-  if (held.has('a')) move.sub(right);
-  const fast = held.has('shift') ? 3 : 1;
-  if (move.lengthSq()) {                          // speed follows zoom: about one view-distance per second
-    move.normalize().multiplyScalar(Math.max(camera.position.distanceTo(orbit.target), 500) * dt * fast);
+  const right = new THREE.Vector3(-forward.z, 0, forward.x), rise = on('up', 'flyUp') - on('down', 'flyDown');
+  const move = (looking ? ahead : forward).clone().multiplyScalar(on('forward', 'flyForward') - on('back', 'flyBack'))   // flying goes where you look, up and down too
+    .addScaledVector(right, on('right', 'flyRight') - on('left', 'flyLeft'));
+  move.y += rise;
+  const speed = fast ? 3 : 1;
+  if (move.lengthSq() > 1e-6) {                   // speed follows zoom: about one view-distance per second
+    move.normalize().multiplyScalar(Math.max(camera.position.distanceTo(orbit.target), 500) * dt * speed * flySpeed);
     camera.position.add(move);
     orbit.target.add(move);
+    if (looking || rise) flew = true;
+  } else if (flew && !looking) {
+    flew = false;
+    reseat();
   }
-  const turn = (held.has('e') ? 1 : 0) - (held.has('q') ? 1 : 0);
+  const turn = on('turnRight') - on('turnLeft');
   if (turn) {
-    const offset = camera.position.clone().sub(orbit.target).applyAxisAngle(new THREE.Vector3(0, 1, 0), turn * fast * dt * Math.PI / 2);
+    const offset = camera.position.clone().sub(orbit.target).applyAxisAngle(new THREE.Vector3(0, 1, 0), turn * speed * dt * Math.PI / 2);
     camera.position.copy(orbit.target).add(offset);
   }
 }
-export function focus(uids) {
-  const list = uids.map(meshOf).filter(Boolean);
+const surfaceHit = () => ray.intersectObjects([...meshes.values(), ...[...tiles.values()].map(t => t.mesh)].filter(o => o.visible && !(o.userData.e && isVolume(o.userData.e))), false)[0];
+function reseat() {                               // after flying, the point orbited and built on is again what is in the middle of the view
+  camera.updateMatrixWorld();
+  ray.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const hit = surfaceHit();
+  if (hit && hit.distance > 100 && hit.distance < 50000) orbit.target.copy(hit.point);
+}
+// The wheel and two fingers on a trackpad: zoom towards what is under the pointer, which stays under it, or pan.
+// Pinching (the browser says Ctrl) always zooms; while looking around the wheel sets the flying speed.
+let zoomAt = null, wheelAt = { x: 0, y: 0, t: 0 };
+renderer.domElement.addEventListener('wheel', ev => {
+  ev.preventDefault();
+  ev.stopImmediatePropagation();                  // not OrbitControls' own zoom
+  const lines = ev.deltaMode === 1 ? 33 : ev.deltaMode === 2 ? 800 : 1, dx = ev.deltaX * lines, dy = ev.deltaY * lines;
+  if (looking) {
+    flySpeed = Math.min(8, Math.max(0.125, flySpeed * 0.9 ** (dy / 100)));
+    ui.status.value = { text: `Flying speed × ${+flySpeed.toFixed(2)}`, kind: '' };
+    return;
+  }
+  if (controls.value.wheel === 'pan' && !ev.ctrlKey) {
+    const px = pixelAt(orbit.target), by = new THREE.Vector3(dx * px, -dy * px, 0).applyQuaternion(camera.quaternion);
+    camera.position.add(by);
+    orbit.target.add(by);
+    return;
+  }
+  const now = performance.now();
+  if (!zoomAt || now - wheelAt.t > 250 || Math.hypot(ev.clientX - wheelAt.x, ev.clientY - wheelAt.y) > 3) {
+    setPointer(ev);
+    camera.updateMatrixWorld();
+    ray.setFromCamera(pointer, camera);
+    const at = surfaceHit()?.point ?? ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -orbit.target.y), new THREE.Vector3());
+    const far = 10 * camera.position.distanceTo(orbit.target);
+    zoomAt = at && at.distanceTo(camera.position) < far ? at.clone() : orbit.target.clone();   // the sky, the horizon: the middle
+  }
+  wheelAt = { x: ev.clientX, y: ev.clientY, t: now };
+  const scale = Math.min(4, Math.max(0.25, 0.95 ** (-dy * (ev.ctrlKey ? 10 : 1) / 100)));
+  camera.position.sub(zoomAt).multiplyScalar(scale).add(zoomAt);
+  orbit.target.sub(zoomAt).multiplyScalar(scale).add(zoomAt);
+}, { capture: true, passive: false });
+export function focus(uids) {                     // the objects, or with none all that is built on the floor
+  const floor = floorOf(docSig.value), built = o => { const e = o.userData.e; return o.visible && e.uid !== floor?.uid && (single(e) || e.bounds && !isVolume(e)); };
+  const list = uids.length ? uids.map(meshOf).filter(Boolean) : [...meshes.values()].filter(built);
   if (!list.length) return;
   const box = unionBox(list), c = box.getCenter(new THREE.Vector3());
-  const d = Math.max(box.getSize(new THREE.Vector3()).length() * 1.6, 800);
+  const d = Math.max(box.getSize(new THREE.Vector3()).length() * (uids.length ? 1.6 : 1.1), 800);
   camera.position.copy(c).add(camera.position.clone().sub(orbit.target).normalize().multiplyScalar(d));
   orbit.target.copy(c);
+}
+const FROM = { top: [0, 0, 1], front: [1, 0, 0], side: [0, 1, 0] };   // the side of the target the camera goes to, in map axes
+export function viewFrom(side) {
+  const away = camera.position.distanceTo(orbit.target);
+  camera.position.copy(orbit.target).addScaledVector(toThree(FROM[side]), away);
 }
 export function lookAt(target, from) { orbit.target.copy(toThree(target)); camera.position.copy(toThree(from)); }
 
@@ -706,9 +835,12 @@ function setPointer(ev) {
   const r = renderer.domElement.getBoundingClientRect();
   pointer.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
 }
-let downAt = null, stroking = false, brushPoint = null, brushOn = false;
+let downAt = null, gripped = false, stroking = false, brushPoint = null, brushOn = false;   // gripped: this press took hold of the gizmo
+const travelled = (x, y) => !!downAt && Math.hypot(x - downAt[0], y - downAt[1]) > 4;   // a drag by now, not a click
 renderer.domElement.addEventListener('pointerdown', ev => {
   downAt = [ev.clientX, ev.clientY];
+  gripped = false;
+  pressed(ev);
   if (!brushOn || ev.button !== 0 || ev.altKey) return;
   setPointer(ev);
   brushPoint = brushHit();
@@ -732,7 +864,7 @@ window.addEventListener('pointerup', () => {
   hooks.strokeEnd(brushPoint?.clone() ?? null);
 });
 renderer.domElement.addEventListener('pointerup', ev => {
-  if (brushOn || !downAt || Math.hypot(ev.clientX - downAt[0], ev.clientY - downAt[1]) > 4 || gizmo.dragging) return;
+  if (brushOn || ev.button !== 0 || !downAt || travelled(ev.clientX, ev.clientY) || gripped) return;
   setPointer(ev);
   ray.setFromCamera(pointer, camera);
   const hits = ray.intersectObjects([...meshes.values()].filter(o => o.visible), false);
