@@ -4,11 +4,13 @@ import { h, render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html } from 'htm/preact';
 import { signal } from '@preact/signals';
+import { ACTIONS, BUTTONS, DRAGS, MAC, PRESETS, WHEEL, comboOf, controls, hint, isHeldAction, keyFor, keyOf, setDrag, setKey, setWheel, shown, usePreset } from './keys.js';
 
 export const SNAP_STEPS = [10, 25, 50, 100, 250, 500];
-const MAC = /Mac|iPhone|iPad/.test(navigator.platform), MOD = MAC ? '⌘' : 'Ctrl+', SHIFT_MOD = MAC ? '⇧⌘' : 'Ctrl+Shift+';
+const MOD = MAC ? '⌘' : 'Ctrl+';
 export const ui = {
   mode: signal('translate'),                     // the gizmo's tool
+  axis: signal(null),                            // the gizmo handle last clicked ('X', 'XZ', 'XYZ'; three's axes): typed numbers go to it
   sculpting: signal(false), canSculpt: signal(true),
   snap: signal(false), snapStep: signal(50),
   view: signal({ checkpoints: true, volumes: false, markers: true, huge: false, ids: false, playMotion: true, gameTextures: false }),
@@ -42,7 +44,7 @@ const VIEW = [
   ['playMotion', 'Play moving shapes', 'Moving shapes move in the view as they will in the game'],
   ['gameTextures', 'Game textures', "Textures and colours of the game's own surfaces, read from the game folder (TAGame/CookedPCConsole)"],
 ];
-const SNAP_TITLE = `Dragging lines edges up with the grid and with shapes nearby, sizes in grid steps, turns 15° at a time; hold ${MAC ? '⌘' : 'Ctrl'} while dragging to snap the other way (G)`;
+const snapTitle = () => hint(`Dragging lines edges up with the grid and with shapes nearby, sizes in grid steps, turns 15° at a time; hold ${MAC ? '⌘' : 'Ctrl'} while dragging to snap the other way`, 'snap');
 
 function Toolbar({ act }) {
   const modes = ui.modes.value, view = ui.view.value;
@@ -51,17 +53,17 @@ function Toolbar({ act }) {
   return html`
     <div class="flex items-center gap-1 min-w-0">
       <button class="btn btn-sm btn-ghost btn-square" title="New map: flat grass, the car and the ball" onClick=${act.newMap}><${Icon} name="FilePlus"/></button>
-      <button class="btn btn-sm btn-ghost btn-square" title=${`Open a Rocket League workshop map (.udk), a map piece (.json), a 3D model (.glb, .gltf, .obj, .stl) or a picture, or drop one on the view. Nothing leaves this computer. (${MOD}O)`} onClick=${act.open}><${Icon} name="FolderOpen"/></button>
-      <button class="btn btn-sm btn-ghost btn-square" title=${`Undo (${MOD}Z)`} onClick=${act.undo}><${Icon} name="Undo2"/></button>
-      <button class="btn btn-sm btn-ghost btn-square" title=${`Redo (${SHIFT_MOD}Z)`} onClick=${act.redo}><${Icon} name="Redo2"/></button>
+      <button class="btn btn-sm btn-ghost btn-square" title=${hint(`Open a Rocket League workshop map (.udk), a map piece (.json), a 3D model (.glb, .gltf, .obj, .stl) or a picture, or drop one on the view. Nothing leaves this computer.`, 'open')} onClick=${act.open}><${Icon} name="FolderOpen"/></button>
+      <button class="btn btn-sm btn-ghost btn-square" title=${hint('Undo', 'undo')} onClick=${act.undo}><${Icon} name="Undo2"/></button>
+      <button class="btn btn-sm btn-ghost btn-square" title=${hint('Redo', 'redo')} onClick=${act.redo}><${Icon} name="Redo2"/></button>
       <span class="mx-1.5 h-5 w-px shrink-0 bg-base-300"></span>
       <div class="join shrink-0" role="toolbar" aria-label="Tools">
-        ${tool('translate', 'Move', 'Move (1)')}${tool('rotate', 'Rotate3d', 'Rotate (2)')}${tool('scale', 'Scaling', 'Scale (3)')}
-        <button class="btn btn-sm btn-square join-item ${ui.sculpting.value ? 'active' : ''}" disabled=${!ui.canSculpt.value} title="Sculpt the ground: hills, mountains and roads (T)" onClick=${act.toggleSculpt}><${Icon} name="Mountain"/></button>
+        ${tool('translate', 'Move', hint('Move', 'translate'))}${tool('rotate', 'Rotate3d', hint('Rotate', 'rotate'))}${tool('scale', 'Scaling', hint('Scale', 'scale'))}
+        <button class="btn btn-sm btn-square join-item ${ui.sculpting.value ? 'active' : ''}" disabled=${!ui.canSculpt.value} title=${hint('Sculpt the ground: hills, mountains and roads', 'sculpt')} onClick=${act.toggleSculpt}><${Icon} name="Mountain"/></button>
       </div>
-      <label class="ml-2 flex shrink-0 cursor-pointer items-center gap-1.5 text-base-content/70" title=${SNAP_TITLE}>
+      <label class="ml-2 flex shrink-0 cursor-pointer items-center gap-1.5 text-base-content/70" title=${snapTitle()}>
         <input type="checkbox" class="toggle toggle-xs toggle-primary" checked=${ui.snap.value} onChange=${e => act.setSnap(e.currentTarget.checked)}/> Snap</label>
-      <select class="select select-xs ml-1 w-24 shrink-0" title="Grid step ([ and ])" value=${ui.snapStep.value} onChange=${e => act.setSnapStep(+e.currentTarget.value)}>${face(`${ui.snapStep.value} units`)}
+      <select class="select select-xs ml-1 w-24 shrink-0" title=${hint('Grid step', 'stepDown', 'stepUp')} value=${ui.snapStep.value} onChange=${e => act.setSnapStep(+e.currentTarget.value)}>${face(`${ui.snapStep.value} units`)}
         ${SNAP_STEPS.map(s => html`<option value=${s}>${s} units</option>`)}
       </select>
     </div>
@@ -70,15 +72,17 @@ function Toolbar({ act }) {
         <summary class="btn btn-sm btn-ghost" title="What the view shows"><${Icon} name="Eye"/><span class="max-[1200px]:hidden">View</span><${Icon} name="ChevronDown" class="size-3 opacity-60"/></summary>
         <div class="${menu} w-72">
           ${VIEW.map(([key, label, title]) => html`<label title=${title}><input type="checkbox" class="checkbox checkbox-xs" checked=${view[key]} onChange=${e => act.setView(key, e.currentTarget.checked)}/> ${label}</label>`)}
+          <div class="join mt-1 w-full">${[['top', 'Top'], ['front', 'Front'], ['side', 'Side']].map(([side, label]) => html`
+            <button class="btn btn-sm join-item flex-1" title=${hint(`Look from the ${side}`, side)} onClick=${() => act.viewFrom(side)}>${label}</button>`)}</div>
         </div>
       </details>
       <button id="scriptButton" class="btn btn-sm btn-ghost" title="Events and what they set off, in JavaScript" onClick=${act.toggleScript}><${Icon} name="CodeXml"/><span class="max-[1200px]:hidden">Script</span></button>
-      <button class="btn btn-sm btn-ghost btn-square" title="Keyboard and mouse controls (?)" onClick=${() => { ui.helpOpen.value = !ui.helpOpen.value; }}><${Icon} name="CircleHelp"/></button>
+      <button class="btn btn-sm btn-ghost btn-square" title=${hint('Keyboard and mouse controls', 'help')} onClick=${() => { ui.helpOpen.value = !ui.helpOpen.value; }}><${Icon} name="CircleHelp"/></button>
       <a class="btn btn-sm btn-ghost btn-square" href="https://github.com/hajnalben/rl-map-editor" target="_blank" rel="noopener" title="Source code on GitHub (MIT)"><${Icon} name="Github"/></a>
       <a class="btn btn-sm btn-ghost btn-square" href="https://buymeacoffee.com/hajnalben" target="_blank" rel="noopener" title="Buy me a coffee"><${Icon} name="Coffee"/></a>
       <span class="mx-1.5 h-5 w-px shrink-0 bg-base-300"></span>
-      <button class="btn btn-sm" title=${`Save the map as a .udk file (${MOD}S)`} onClick=${act.save}><${Icon} name="Save"/>Save as…</button>
-      <button class="btn btn-sm btn-primary" title=${`Writes the map over Free Play's Underpass (Chrome or Edge). Be on the main menu, not in Underpass. (${MOD}↵)${ui.slot.value ? `\n${ui.slot.value}` : ''}`} onClick=${act.play}><${Icon} name="Gamepad2"/>Load into game</button>
+      <button class="btn btn-sm" title=${hint('Save the map as a .udk file', 'save')} onClick=${act.save}><${Icon} name="Save"/>Save as…</button>
+      <button class="btn btn-sm btn-primary" title=${`Writes the map over Free Play's Underpass (Chrome or Edge). Be on the main menu, not in Underpass.${keyFor('play') ? ` (${keyFor('play')})` : ''}${ui.slot.value ? `\n${ui.slot.value}` : ''}`} onClick=${act.play}><${Icon} name="Gamepad2"/>Load into game</button>
       <details class="dropdown dropdown-end">
         <summary class="btn btn-sm btn-ghost btn-square" title="More game actions"><${Icon} name="EllipsisVertical"/></summary>
         <div class="${menu} w-64">${ui.slot.value && html`<div class="px-2 py-1 text-xs text-base-content/60">${ui.slot.value}</div>`}
@@ -98,25 +102,105 @@ const Footer = () => html`
     <div id="status" class=${ui.status.value.kind}>${ui.status.value.text}</div>
   </div>
   <div class="flex items-center gap-1 whitespace-nowrap text-base-content/60">
-    <kbd class="kbd kbd-xs">WASD</kbd> move · <kbd class="kbd kbd-xs">Q</kbd><kbd class="kbd kbd-xs">E</kbd> turn · drag to orbit · <kbd class="kbd kbd-xs">?</kbd> all controls
+    <${FooterHint}/>
   </div>`;
 
-const KEYS = [
-  ['W A S D', 'Move the camera (Shift: faster)'], ['Q / E', 'Turn the camera'], ['Left-drag · Right-drag · Wheel', 'Orbit · pan · zoom'],
-  ['Click', `Select · Shift-click adds or takes away · ${MOD}A all shown · F focuses · Esc deselects`], ['1 / 2 / 3', 'Move / rotate / scale the selection'],
-  ['G · [ ]', `Snap on or off · grid step: edges to the grid and to shapes nearby, sizes in steps, 15° turns (${MAC ? '⌘' : 'Ctrl'} while dragging: the other way)`],
-  ['T', `Sculpt the ground (Shift lowers, ${MAC ? '⌥' : 'Alt'}-drag orbits)`], [`${MOD}D · ${MAC ? '⌫' : 'Delete'}`, 'Duplicate · delete'],
-  [`${MOD}C · ${MOD}V`, 'Copy · paste where you look, in this map or another'], [`${MOD}Z · ${SHIFT_MOD}Z`, 'Undo · redo'],
-  [`${MOD}S · ${MOD}O`, 'Save as · open a map, piece, model or picture'], [`${MOD}↵`, 'Load into game'], ['?', 'Show or hide this'],
-];
-const Help = () => !ui.helpOpen.value ? null : html`
-  <div class="fixed inset-0 z-30 grid place-items-center bg-black/50" onClick=${() => { ui.helpOpen.value = false; }}>
-    <div class="w-[min(560px,calc(100vw-32px))] p-5 bg-base-200 border border-white/10 rounded-box shadow-2xl">
-      <h2 class="text-xs uppercase tracking-wider text-base-content/60 mb-3">Controls</h2>
-      <dl class="grid grid-cols-[auto_1fr] gap-x-5 gap-y-1.5 [&_dt]:text-primary [&_dt]:whitespace-nowrap">${KEYS.map(([k, d]) => html`<dt>${k}</dt><dd>${d}</dd>`)}</dl>
-      <p class="mt-4 text-base-content/60">AI agents that can run JavaScript in this page can build maps here on their own: <code class="px-1 rounded bg-base-300 text-base-content">await mapAI.help()</code> (or <a class="link link-primary" href="ai-guide.md" target="_blank">ai-guide.md</a>) explains how.</p>
-    </div>
+const FooterHint = () => {
+  const { mouse } = controls.value, kbd = k => html`<kbd class="kbd kbd-xs">${k}</kbd>`, tools = ['translate', 'rotate', 'scale'].map(keyFor), help = keyFor('help');
+  const drags = Object.entries(BUTTONS).filter(([b]) => mouse[b][0] !== 'none').map(([b, name]) => `${name.toLowerCase()}: ${DRAGS[mouse[b][0]].toLowerCase()}`);
+  return html`${tools.every(Boolean) && html`${tools.map(kbd)} move, rotate, scale · `}${drags.join(' · ')}${help && html` · ${kbd(help)} all controls`}`;
+};
+
+// The Measurements box: shown once a handle of the gizmo is clicked, takes the numbers typed from then on
+const AXIS_NAME = { X: 'X', Z: 'Y', Y: 'Z' }, TURN_NAME = { X: 'roll', Z: 'pitch', Y: 'yaw' };
+function Measure({ act }) {
+  const axis = ui.axis.value, mode = ui.mode.value, [wrong, setWrong] = useState(null);
+  const error = wrong?.handle === mode + axis ? wrong.text : null, setError = text => setWrong(text && { handle: mode + axis, text });
+  if (!axis || !ui.inspect.value) return null;
+  const letters = ['X', 'Z', 'Y'].filter(c => axis.includes(c)), many = letters.length > 1;
+  const label = mode === 'rotate' ? `Turn ${TURN_NAME[axis]}` : `${mode === 'scale' ? 'Size' : 'Move'} ${letters.map(c => AXIS_NAME[c]).join(' ')}`;
+  const example = mode === 'scale' ? (letters.length === 2 ? '200 100 or *2' : '200 or *2') : mode === 'rotate' ? '45 or 90/3' : many ? [200, 100, 50].slice(0, letters.length).join(' ') : '200 or 200/5';
+  const keys = e => {
+    const box = e.currentTarget;
+    if (e.key === 'Escape') { box.value = ''; box.blur(); }
+    if (e.key !== 'Enter') return setError(null);
+    e.preventDefault();
+    if (!box.value.trim()) return box.blur();
+    const problem = act.applyMeasure(box.value, e.shiftKey);
+    setError(problem);
+    if (!problem) { box.value = ''; box.blur(); }
+  };
+  return html`<div class="absolute left-1/2 top-3 z-[4] flex -translate-x-1/2 flex-col items-center gap-1">
+    <label class="input input-sm w-64 bg-base-200 shadow-xl" title=${`Type a number, then Enter; Shift+Enter puts a copy there instead.\n${mode === 'scale' ? '200: that size · *2: twice the size · =2: the Inspector\'s Scale'
+      : '200/5: 5 copies spread up to 200 · 200x5: 5 copies, each 200 further · =200: to that value in the Inspector'}`}>
+      <span class="whitespace-nowrap text-base-content/60">${label}</span>
+      <input id="measure" autocomplete="off" spellcheck="false" placeholder=${example} onKeyDown=${keys} onBlur=${e => { e.currentTarget.value = ''; setError(null); }}/></label>
+    ${error && html`<div class="rounded bg-base-300/90 px-2 py-0.5 text-xs text-error">${error}</div>`}
   </div>`;
+}
+
+// The controls: what each key and drag does, to look up and to change. Click a key, then press the new one.
+function KeyRow({ id, label, listening, listen }) {
+  const list = controls.value.keys[id], at = listening?.id === id ? listening.n : -1;
+  const key = (n, text) => at === n
+    ? html`<button class="btn btn-xs btn-primary" onClick=${() => listen(null)}>Press a key…</button>${n < list.length && html`<button class="btn btn-xs btn-ghost" title="Remove this key" onClick=${() => { setKey(id, n, null); listen(null); }}>✕</button>`}`
+    : html`<button class="btn btn-xs ${n < list.length ? 'btn-neutral' : 'btn-ghost opacity-50'}" title=${n < list.length ? 'Change this key' : 'Add a key'} onClick=${() => listen({ id, n })}>${text}</button>`;
+  return html`<div class="flex min-h-6 items-center gap-1"><span class="grow">${label}</span>${list.map((c, n) => key(n, shown(c)))}${list.length < 3 && key(list.length, '+')}</div>`;
+}
+const LABEL = Object.fromEntries(ACTIONS.flatMap(([group, , list]) => list.map(([id, label]) => [id, group === 'Fly' ? `Fly: ${label}` : label])));
+function Controls() {
+  const [listening, listen] = useState(/** @type {{id: string, n: number} | null} */ (null)), [note, setNote] = useState(null);
+  const { preset, changed, mouse, wheel } = controls.value;
+  useEffect(() => {
+    if (!listening) return;
+    const press = e => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === 'Escape') return listen(null);
+      const combo = isHeldAction(listening.id) ? keyOf(e) : comboOf(e);
+      if (!combo) return;                         // Shift and the like: wait for the key itself
+      const taken = setKey(listening.id, listening.n, combo);
+      setNote(taken ? `${shown(combo)} was "${LABEL[taken]}", which no longer has it.` : null);
+      listen(null);
+    };
+    addEventListener('keydown', press, true);
+    return () => removeEventListener('keydown', press, true);
+  }, [listening]);
+  const select = (value, options, onChange, title) => html`<select class="select select-xs w-full" title=${title} value=${value} onChange=${e => onChange(e.currentTarget.value)}>${face(options[value])}
+    ${Object.entries(options).map(([v, text]) => html`<option value=${v}>${text}</option>`)}</select>`;
+  const heading = (text, more) => html`<h3 class="mb-1 text-[11px] font-semibold uppercase tracking-wider text-base-content/60">${text}${more && html` <span class="font-normal normal-case tracking-normal">${more}</span>`}</h3>`;
+  return html`
+    <div class="fixed inset-0 z-30 grid place-items-center bg-black/50" onClick=${e => { if (e.target === e.currentTarget) ui.helpOpen.value = false; }}>
+      <div class="flex max-h-[calc(100vh-32px)] w-[min(760px,calc(100vw-32px))] flex-col border border-white/10 bg-base-200 rounded-box shadow-2xl">
+        <div class="flex items-center gap-2 border-b border-white/5 py-2.5 pl-5 pr-3"><b class="text-base">Controls</b><span class="grow"></span>
+          <span class="text-base-content/60">Like</span><div class="w-48">${select(preset, Object.fromEntries(Object.entries(PRESETS).map(([k, p]) => [k, p.name])), v => { setNote(null); listen(null); usePreset(v); }, 'Keys and drags of a program you know; your own changes start over')}</div>
+          <button class="btn btn-xs" disabled=${!changed} title="Undo your own changes to the keys and drags" onClick=${() => { setNote(null); listen(null); usePreset(preset); }}>Reset</button>
+          <button class="btn btn-sm btn-square btn-ghost" title="Close (Esc)" onClick=${() => { ui.helpOpen.value = false; }}>✕</button></div>
+        <div class="min-h-0 overflow-auto px-5 py-4">
+          ${note && html`<p class="mb-3 text-warning">${note}</p>`}
+          <div class="mb-4">${heading('Mouse and trackpad')}
+            <div class="grid grid-cols-[auto_1fr_1fr_1fr] items-center gap-x-2 gap-y-1">
+              <span></span><span class="text-base-content/60">Alone</span><span class="text-base-content/60">With Shift</span><span class="text-base-content/60">With ${MAC ? '⌥' : 'Alt'}</span>
+              ${Object.entries(BUTTONS).map(([b, name]) => html`<span>${name}</span>${mouse[b].map((does, k) => select(does, DRAGS, v => setDrag(b, k, v)))}`)}
+              <span>Wheel, two fingers</span>${select(wheel, WHEEL, setWheel)}<span class="col-span-2 text-base-content/60">Pinching always zooms.</span>
+            </div></div>
+          ${heading('Selecting and typing sizes')}
+          <dl class="mb-4 grid grid-cols-[auto_1fr] gap-x-5 gap-y-1 [&_dt]:text-primary [&_dt]:whitespace-nowrap">
+            <dt>Click · Shift-click</dt><dd>Select · add or take away. Esc deselects</dd>
+            <dt>${MAC ? '⌘' : 'Ctrl'} while dragging</dt><dd>Snaps the other way</dd>
+            <dt>Click a handle, 200 ↵</dt><dd>Moves by 200, turns by 200°, or makes that side 200 long</dd>
+            <dt>200 ⇧↵</dt><dd>Puts a copy there instead</dd>
+            <dt>200/5 ↵ · 200x5 ↵</dt><dd>5 copies spread evenly up to 200 · 5 copies, each 200 from the one before</dd>
+            <dt>=200 ↵ · *2 ↵</dt><dd>To the Inspector's value 200 · twice the size (Scale)</dd>
+          </dl>
+          <div class="mb-4 columns-2 gap-8">${ACTIONS.map(([group, more, list]) => html`<section class="mb-4 break-inside-avoid">${heading(group, more)}
+            ${list.map(([id, label]) => html`<${KeyRow} id=${id} label=${label} listening=${listening} listen=${listen}/>`)}</section>`)}</div>
+          <p class="mt-4 text-base-content/60">AI agents that can run JavaScript in this page can build maps here on their own: <code class="px-1 rounded bg-base-300 text-base-content">await mapAI.help()</code> (or <a class="link link-primary" href="ai-guide.md" target="_blank">ai-guide.md</a>) explains how.</p>
+        </div>
+      </div>
+    </div>`;
+}
+const Help = () => ui.helpOpen.value ? html`<${Controls}/>` : null;
 
 const Search = ({ value, placeholder, onInput }) => html`
   <label class="input input-sm w-full"><${Icon} name="Search" class="size-3.5 opacity-50"/>
@@ -189,7 +273,7 @@ const AXES = [['X', 'text-error'], ['Y', 'text-info'], ['Z', 'text-success']];
 const TURNS = [['R', 'text-error', 'Roll', 2], ['P', 'text-info', 'Pitch', 0], ['Y', 'text-success', 'Yaw', 1]];
 const Vec = ({ label, title, values, step, axes = AXES, unused = [], onChange }) => html`
   <div class="vec" title=${title}><span>${label}</span>${axes.map(([letter, color, name, k = AXES.findIndex(a => a[0] === letter)]) => html`<label class="input input-sm w-full ${unused.includes(k) ? 'invisible' : ''}" title=${name}>
-    <span class=${color}>${letter}</span><input type="number" step=${step} value=${values[k]} onChange=${e => onChange(k, e.currentTarget.value)}/></label>`)}</div>`;
+    <span class=${color}>${letter}</span><input type="number" step=${step} value=${values[k]} onFocus=${e => e.currentTarget.select()} onChange=${e => onChange(k, e.currentTarget.value)}/></label>`)}</div>`;
 const Join = ({ buttons }) => html`<div class="join w-full">${buttons.map(([label, title, active, onClick, disabled]) => html`
   <button class="btn btn-sm join-item flex-1 ${active ? 'active' : ''}" title=${title} disabled=${disabled} onClick=${onClick}>${label}</button>`)}</div>`;
 const PICTURE = 'picture';                       // the Surface option that asks for a picture
@@ -297,9 +381,9 @@ function Arrange({ act }) {                      // copies in a row, and the sel
 }
 const Actions = ({ act }) => html`
   <div class="actions">
-    <div><button class="btn btn-sm" title=${`Duplicate (${MOD}D)`} onClick=${act.duplicate}>Duplicate</button>
-      <button class="btn btn-sm" title=${`Copy, to paste where you look in this map or another (${MOD}C, ${MOD}V)`} onClick=${act.copy}>Copy</button>
-      <button class="btn btn-sm text-error" title=${`Delete (${MAC ? '⌫' : 'Delete'})`} onClick=${act.delete}>Delete</button></div>
+    <div><button class="btn btn-sm" title=${hint('Duplicate', 'duplicate')} onClick=${act.duplicate}>Duplicate</button>
+      <button class="btn btn-sm" title=${hint('Copy, to paste where you look in this map or another', 'copy', 'paste')} onClick=${act.copy}>Copy</button>
+      <button class="btn btn-sm text-error" title=${hint('Delete', 'delete')} onClick=${act.delete}>Delete</button></div>
     <div><button class="btn btn-sm" title="Keep it under Add > Your pieces, for any map" onClick=${act.savePiece}>Save as piece</button>
       <button class="btn btn-sm" title="Save it as a file to share: opening or dropping it places it" onClick=${act.exportPiece}>Export…</button></div>
   </div>`;
@@ -352,7 +436,7 @@ function Brush({ act }) {                        // the terrain brush, while scu
     <label class="field">Strength <input type="range" class="range range-xs range-primary w-full" min="1" max="100" value=${ui.brushStrength.value}
       onInput=${e => { ui.brushStrength.value = +e.currentTarget.value; }}/></label>
     <div class="text-base-content/60">${tool === 'road' ? 'Drag along the road. The circle is its width; it climbs evenly from where you press to where you let go'
-      : 'Drag on the ground to paint · Shift: lower'} · ⌥-drag: orbit</div>
+      : 'Drag on the ground to paint · Shift: lower'} · ${MAC ? '⌥' : 'Alt'}-drag: ${DRAGS[controls.value.mouse.left[2]].toLowerCase()}</div>
     ${terrain.options.length ? html`<label class="field">Surface <${SurfaceSelect} s=${{ value: terrain.value, missing: null }} disabled=${terrain.locked}
       title="Surface of the hills, as the Ground's until you pick one; set for good when the first hill is saved" onChange=${act.setTerrainSurface}/></label>` : null}`;
 }
@@ -416,7 +500,7 @@ function Ask() {
 
 // Every `title` shows as our own tooltip: sooner than the browser's, styled, its shortcut "(⌘S)" as keys. While the
 // pointer is on an element its title moves to data-tip, so the browser's own doesn't show too; it comes back after.
-const KEY = /^(?:[⌘⇧⌥⌃]*.|Ctrl\+.+|Delete)$/u;
+const KEY = /^(?:[⌘⇧⌥⌃]*(?:.|PgUp|PgDn|Home|End|Space|Tab|F\d+)|(?:Ctrl|Alt|Shift)\+.+|Delete|Backspace|Insert)$/u;
 function tooltips() {
   const tip = Object.assign(document.createElement('div'), { id: 'tip', popover: 'manual', role: 'tooltip' });
   document.body.append(tip);
@@ -465,7 +549,7 @@ export function mountUI(act) {
   render(html`<${LeftPanel} act=${act}/>`, at('leftPanel'));
   render(html`<${Inspector} act=${act}/>`, at('selection'));
   render(html`<${Brush} act=${act}/>`, at('brush'));
-  render(html`<${Loading}/>`, at('loadingMount'));
+  render(html`<${Loading}/><${Measure} act=${act}/>`, at('loadingMount'));
   render(html`<${ScriptPanel} act=${act}/>`, at('scriptMount'));
   render(html`<${Footer}/>`, at('footer'));
   render(html`<${Help}/><${Ask}/>`, at('overlays'));

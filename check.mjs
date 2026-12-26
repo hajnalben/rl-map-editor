@@ -14,6 +14,8 @@ import { Package, unpackage } from './ue3.js';
 import { surfaceLook, textureImage } from './looks.js';
 import { blankMap } from './blank.js';
 import { BUILT_IN, asMeshInput } from './shapes.js';
+import { PRESETS, comboOf, controls, setKey, usePreset } from './keys.js';
+import { parseMeasure } from './measure.js';
 
 // GUIDs from a seeded generator: then a build is the same bytes every time
 let seed = 0;
@@ -95,6 +97,25 @@ for (const [kind, flag, squeeze] of [['zlib', 1, b => new Uint8Array(deflateSync
   describe(new Package(back));
   console.log(`compressed maps: a ${kind} copy unpacks byte for byte`);
 }
+
+// Typed measurements and the controls
+const equal = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`); };
+const measure = (text, axes) => { const m = parseMeasure(text, axes); return m.error ? 'error' : [`${m.absolute ? '=' : ''}${m.factor ? '*' : ''}`, m.values, m.copies, m.split]; };
+for (const [text, axes, want] of /** @type {[string, number, any][]} */ ([
+  ['200', 1, ['', [200], 0, false]], ['-12,5', 1, ['', [-12.5], 0, false]], ['.5', 1, ['', [0.5], 0, false]], ['200/5', 1, ['', [200], 5, true]], ['200 x 5', 1, ['', [200], 5, false]],
+  ['200*5', 1, ['', [200], 5, false]], ['=-40', 1, ['=', [-40], 0, false]], ['*2', 1, ['*', [2], 0, false]], ['200 100', 2, ['', [200, 100], 0, false]], ['200,100', 2, ['', [200, 100], 0, false]],
+  ['1,5;2,5', 2, ['', [1.5, 2.5], 0, false]], ['100 0 50/2', 3, ['', [100, 0, 50], 2, true]], ['', 1, 'error'], ['2/', 1, 'error'], ['200/0', 1, 'error'], ['200/201', 1, 'error'], ['abc', 1, 'error'], ['1 2', 3, 'error'],
+])) equal(`typed ${text}`, measure(text, axes), want);
+const press = (key, more = {}) => comboOf({ key, code: '', ...more });
+equal('key names', [press('w'), press('Z', { shiftKey: true, metaKey: true }), press('?', { shiftKey: true }), press('∆', { altKey: true, code: 'KeyJ' }), press('Shift', { shiftKey: true }),
+  press('[', { ctrlKey: true, altKey: true, getModifierState: k => k === 'AltGraph' })], ['W', 'Mod+Shift+Z', '?', 'Alt+J', null, '[']);
+for (const [name, { keys }] of Object.entries(PRESETS)) {   // a key does one thing, or one more while flying
+  const used = Object.entries(keys).filter(([id]) => !id.startsWith('fly')).flatMap(([, list]) => list);
+  equal(`${name}: keys used twice`, used.filter((k, n) => used.indexOf(k) !== n), []);
+}
+equal('a key taken over', [setKey('translate', 0, 'E'), controls.value.keys.translate, controls.value.keys.rotate, controls.value.keys.flyUp], ['rotate', ['E'], [], ['E']]);
+usePreset('unreal');
+console.log('typed measurements and controls: as expected');
 
 for (const path of process.argv.slice(2).filter(a => a !== '--update')) {
   const source = await unpackage(new Uint8Array(readFileSync(path))), pkg = new Package(source);

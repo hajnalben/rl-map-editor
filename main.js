@@ -20,6 +20,8 @@ import { all, pref, remembered, setPref, stored, storeAll, trust, trusted } from
 import { docSig, ed, eyeOff, runSig, selSig, settledSig, shapeData } from './state.js';
 import { LAVA_FLOOR, abilities, donorSig, groupOf, libRev, mapSig, openGroups, outlineLists, paletteOpen, panelSurface, pieces, selection, surfaceOf, surfaceValue, surfaces } from './panels.js';
 import { installAI } from './ai.js';
+import { actionOf, cameraKey, comboOf, keyFor, keyOf } from './keys.js';
+import { parseMeasure } from './measure.js';
 import { MODEL_FILES, readModel } from './models.js';
 
 const $ = id => document.getElementById(id);
@@ -77,6 +79,8 @@ const one = () => selected().length === 1 ? selected()[0] : null;
 function setMode(mode) {
   const can = abilities(selected());
   if (selected().length && !can.modes.includes(mode)) mode = 'translate';
+  const axis = ui.axis.value;                     // the handle typed numbers go to: kept while the tool has it for this selection
+  if (axis && (!selected().length || mode !== ui.mode.value && axis.length > 1 || mode === 'rotate' && can.yawOnly && axis !== 'Y')) ui.axis.value = null;
   ui.mode.value = mode;
   V.setTools(mode, can);
 }
@@ -137,7 +141,7 @@ async function newMap(ask = true) {
   if (ask && ui.dirty.value && !await confirmed(`Start a new map? Your ${ui.dirty.value} unsaved changes are discarded.`, 'Discard and start new')) return;
   const donor = await extras, blank = blankMap(), floor = describe(new Package(blank)).actors.find(a => a.mesh === 'Floor').i;
   await openBytes(donor ? build(blank, { surfaces: [{ i: floor, material: 'extra:Editor_Grass' }] }, donor) : blank, null);
-  setStatus('New map. Press T to sculpt the ground.');
+  setStatus(`New map.${keyFor('sculpt') ? ` Press ${keyFor('sculpt')} to sculpt the ground.` : ''}`);
 }
 
 // The Script (script.js): run in a sandbox into a plan, which saving writes as Kismet (rules.js). A script that comes
@@ -306,6 +310,58 @@ function makeArray(count, offset) {               // `count` more of the selecti
   place(copies(list, by, n));
   setStatus(`${n * list.length} copies, ${Math.round(Math.hypot(...by))} units apart.`, 'ok');
 }
+
+// Typed measurements: a number for the handle last clicked (measure.js has what can be typed). Enter moves, turns or
+// sizes the selection; Shift+Enter leaves it and puts a copy there; 200/5 and 200x5 make copies in a row. An error
+// comes back as text, for the box to show.
+const UE_ORDER = ['X', 'Z', 'Y'];                 // three's axes in the order Unreal counts them
+const measureAxes = () => UE_ORDER.filter(c => ui.axis.value?.includes(c));
+function applyMeasure(text, copy) {
+  const mode = ui.mode.value, axes = measureAxes(), list = selected();
+  if (!axes.length || !list.length) return null;
+  const m = parseMeasure(text, axes.length);
+  if (m.error) return m.error;
+  if (m.factor && mode !== 'scale') return 'Only Scale takes a factor.';
+  if (m.copies && (m.absolute || mode === 'scale')) return mode === 'scale' ? 'Copies in a row are for Move and Rotate.' : 'Copies in a row take a distance, without the =.';
+  if (m.absolute && mode !== 'translate' && list.length > 1) return 'With several selected, = is for Move only.';
+  const front = list.at(-1), at = axes.map(c => UE_ORDER.indexOf(c));
+  let { values } = m;
+  if (mode === 'scale' && !m.factor && !m.absolute) {
+    const size = V.sizeNow(), sizes = axes.map(c => size[c.toLowerCase()]);
+    if (values.some(v => v <= 0)) return 'A size is above 0.';
+    if (values.length === 1 && axes.length === 2) return 'This handle takes 2 sizes, such as 200 100, or a factor, such as *2.';
+    values = values.length === 1 ? axes.map(() => values[0] / Math.max(...sizes)) : values.map((v, n) => v / (sizes[n] || 1));   // one for all three: the longest side
+  } else if (values.length < axes.length) {
+    if (mode !== 'scale') return `This handle takes ${axes.length} values, such as ${[200, 100, 50].slice(0, axes.length).join(' ')}.`;
+    values = axes.map(() => values[0]);
+  }
+  if (mode === 'scale' && values.some(v => !v)) return 'A scale of 0 leaves nothing.';
+  if (m.absolute && mode === 'translate') values = values.map((v, n) => v - front.loc[at[n]]);
+  if (m.absolute && mode === 'scale') values = values.map((v, n) => v / (front.scale3d[at[n]] * front.scale));
+  if (m.absolute && mode === 'rotate') {          // the Inspector's own roll, yaw or pitch
+    const rot = [...front.rot];
+    rot[{ X: 2, Y: 1, Z: 0 }[axes[0]]] = Math.round(values[0] * 65536 / 360);
+    return measureDone([[{ uid: front.uid, loc: front.loc, rot, scale3d: front.scale3d }]], copy);
+  }
+  const each = m.split ? values.map(v => v / m.copies) : values, order = [...ui.axis.value];   // V.measured takes them in the handle's own order
+  const steps = Array.from({ length: m.copies || 1 }, (_, k) => V.measured(mode, ui.axis.value, order.map(c => each[axes.indexOf(c)] * (mode === 'scale' ? 1 : k + 1))));
+  if (m.split && mode === 'rotate' && values[0] % 360 === 0 && steps.length > 1) steps.pop();   // a full turn ends where it began
+  return measureDone(steps, copy || !!m.copies);
+}
+function measureDone(steps, copy) {               // steps: one or more [{uid, loc, rot, scale3d}], as V.measured gives them
+  V.hooks.dragStart(selSig.value);
+  if (!copy) { V.hooks.dragEnd(steps[0]); return null; }
+  V.hooks.dragEnd(null);
+  const taken = new Set(), placed = steps.flatMap(list => transformed(doc(), list).objects.filter(e => list.some(t => t.uid === e.uid) && !single(e)).map(e => {
+    const c = copyEntity(doc(), e, e.loc, taken);
+    taken.add(c.id);
+    return c;
+  }));
+  if (!placed.length) return 'The spawn and the ball are one of a kind.';
+  place(placed);
+  setStatus(`${placed.length} ${placed.length === 1 ? 'copy' : 'copies'} placed.`, 'ok');
+  return null;
+}
 function remove() {
   const list = selected().filter(e => !single(e));
   if (!list.length) return;
@@ -320,7 +376,7 @@ async function copySelection() {
   if (!clip) return setStatus('Nothing to copy: the spawn and the ball stay where they are.', 'warn');
   clipboard = clip;
   await navigator.clipboard?.writeText(JSON.stringify(clip)).catch(() => {});
-  setStatus(`${clip.objects.length} copied: ⌘V puts them where you look, in this map or another.`, 'ok');
+  setStatus(`${clip.objects.length} copied: ${keyFor('paste') ?? 'Paste'} puts them where you look, in this map or another.`, 'ok');
 }
 async function pasteFromClipboard() {
   const text = await navigator.clipboard?.readText().catch(() => null);
@@ -520,6 +576,7 @@ V.hooks.dragStart = uids => {
 };
 V.hooks.drag = list => show(transformed(doc(), list), true);
 V.hooks.dragEnd = list => {
+  if (!list) return void show(dragFrom);          // a click on a handle
   let d = transformed(doc(), list);
   const kinds = new Set(list.map(t => byUid(d, t.uid).kind));
   if (kinds.has('spawn')) d = settleSpawn(d);
@@ -531,6 +588,7 @@ V.hooks.dragEnd = list => {
 };
 V.hooks.pick = (uid, add) => {
   if (sculpting) return;
+  ui.axis.value = null;
   if (!add) return select(uid ? [uid] : []);
   if (uid) select(selSig.value.includes(uid) ? selSig.value.filter(x => x !== uid) : [...selSig.value, uid]);
 };
@@ -895,32 +953,39 @@ const outlineActs = {
 effect(() => V.setMood(LIGHTING[docSig.value?.lighting]));
 effect(() => { ui.view.value; V.relabel(); });
 
-// Keys
+// Keys: what each does is keys.js's; Escape and the numbers typed for a handle are fixed
+const pickTool = mode => { if (sculpting) setSculpt(false); setMode(mode); };
+const stepBy = by => setSnapStep(SNAP_STEPS[Math.max(0, Math.min(SNAP_STEPS.length - 1, SNAP_STEPS.indexOf(ui.snapStep.value) + by))]);
+/** @type {Record<string, () => any>} */
+const COMMANDS = {
+  translate: () => pickTool('translate'), rotate: () => pickTool('rotate'), scale: () => pickTool('scale'),
+  sculpt: () => setSculpt(!sculpting), snap: () => setSnap(!ui.snap.value), stepDown: () => stepBy(-1), stepUp: () => stepBy(1),
+  focus: () => V.focus(selSig.value), top: () => V.viewFrom('top'), front: () => V.viewFrom('front'), side: () => V.viewFrom('side'), help: () => toggleHelp(),
+  undo, redo, duplicate, copy: copySelection, paste: pasteFromClipboard, delete: remove,
+  selectAll: () => select(doc().objects.filter(x => V.meshOf(x.uid)?.visible && !single(x) && x.kind !== 'template').map(x => x.uid), false),
+  save, open: () => $('file').click(), play,
+};
 const typing = el => el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !['range', 'checkbox'].includes(el.type));
+function escape() {
+  if (sculpting) return setSculpt(false);
+  if (ui.axis.value) { ui.axis.value = null; return; }
+  select([]);
+}
 window.addEventListener('keydown', e => {
   if (typing(e.target) || ui.ask.value) return;
-  const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
-  if (mod && k === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
-  if (e.ctrlKey && k === 'y') { e.preventDefault(); return redo(); }
-  if (mod && k === 's') { e.preventDefault(); return save(); }
-  if (mod && k === 'o') { e.preventDefault(); return $('file').click(); }
-  if (mod && e.key === 'Enter') { e.preventDefault(); return play(); }
-  if (mod && k === 'd') { e.preventDefault(); return duplicate(); }
-  if (mod && k === 'c') { e.preventDefault(); return copySelection(); }
-  if (mod && k === 'v') { e.preventDefault(); return pasteFromClipboard(); }
-  if (mod && k === 'a') { e.preventDefault(); return select(doc().objects.filter(x => V.meshOf(x.uid)?.visible && !single(x) && x.kind !== 'template').map(x => x.uid), false); }
-  if (e.key === '?') return toggleHelp();
-  if (e.key === 'Escape' && ui.helpOpen.value) return toggleHelp(false);
-  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); return remove(); }
-  if (!mod) V.held.add(k);
-  if (k === '1') setMode('translate');
-  if (k === '2') setMode('rotate');
-  if (k === '3') setMode('scale');
-  if (k === 'f') V.focus(selSig.value);
-  if (k === 'g') setSnap(!ui.snap.value);
-  if (k === '[' || k === ']') setSnapStep(SNAP_STEPS[Math.max(0, Math.min(SNAP_STEPS.length - 1, SNAP_STEPS.indexOf(ui.snapStep.value) + (k === ']' ? 1 : -1)))]);
-  if (k === 't') setSculpt(!sculpting);
-  if (k === 'escape') sculpting ? setSculpt(false) : select([]);
+  const combo = comboOf(e), action = combo && actionOf(combo), plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+  if (ui.helpOpen.value) { if (e.key === 'Escape' || action === 'help') { e.preventDefault(); toggleHelp(false); } return; }
+  if (e.key === 'Escape') return escape();
+  if (plain) V.hold(e);
+  if (V.isLooking() && plain) return e.preventDefault();   // flying: letters steer
+  if (ui.axis.value && /^[\d=*.,+-]$/.test(e.key)) {   // the box takes the focus, then the character itself
+    const box = /** @type {HTMLInputElement} */ ($('measure'));
+    if (box) { box.value = ''; box.focus(); }
+    return;
+  }
+  if (action) { e.preventDefault(); return COMMANDS[action](); }
+  const slider = /** @type {HTMLElement} */ (e.target).tagName === 'INPUT';
+  if (plain && !slider && cameraKey(keyOf(e))) e.preventDefault();   // no scrolling along
 });
 // menus close once something in them is picked, or on a click elsewhere
 document.addEventListener('click', e => document.querySelectorAll('details.dropdown[open]').forEach(menu => {
@@ -946,7 +1011,7 @@ const inspectorActs = {
 };
 mountUI({
   newMap, open: () => $('file').click(), undo, redo, pickPicture, pickModel, pickMapItems, setGround, save, play, restore,
-  setMode: mode => { if (sculpting) setSculpt(false); setMode(mode); }, toggleSculpt: () => setSculpt(!sculpting), setSnap, setSnapStep, setView,
+  setMode: pickTool, viewFrom: V.viewFrom, applyMeasure, toggleSculpt: () => setSculpt(!sculpting), setSnap, setSnapStep, setView,
   ...outlineActs, ...inspectorActs, place: placeSnapped, deletePiece,
   toggleScript: () => { ui.scriptOpen.value = !ui.scriptOpen.value; },
   setTool: tool => { ui.brushTool.value = tool; }, setBrushSize: size => { ui.brushSize.value = size; V.showBrush(); },
