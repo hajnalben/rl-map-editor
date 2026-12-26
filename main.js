@@ -973,7 +973,8 @@ function escape() {
 }
 window.addEventListener('keydown', e => {
   if (typing(e.target) || ui.ask.value) return;
-  const combo = comboOf(e), action = combo && actionOf(combo), plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+  const combo = comboOf(e), plain = !e.metaKey && !e.ctrlKey && !e.altKey;
+  const action = combo && (actionOf(combo) ?? (e.altKey && !e.metaKey && !e.ctrlKey && actionOf(e.key)));   // many Mac layouts type [ and ] with ⌥
   if (ui.helpOpen.value) { if (e.key === 'Escape' || action === 'help') { e.preventDefault(); toggleHelp(false); } return; }
   if (e.key === 'Escape') return escape();
   if (plain) V.hold(e);
